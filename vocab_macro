@@ -1,0 +1,676 @@
+import os
+import re
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, scrolledtext
+import keyboard
+import mss
+import pyautogui
+import pyperclip
+import pytesseract
+from PIL import Image, ImageOps
+
+
+def find_tesseract():
+    candidates = [
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+        os.path.join(
+            os.environ.get("LOCALAPPDATA", ""),
+            "Programs",
+            "Tesseract-OCR",
+            "tesseract.exe",
+        ),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+pyautogui.FAILSAFE = True
+
+DEFAULT_WORDS = """el árbol
+the tree
+el río
+the river
+la nube
+the cloud
+el puente
+the bridge
+la llave
+the key
+el reloj
+the clock
+la ventana
+the window
+el barco
+the boat
+la montaña
+the mountain
+el fuego
+the fire
+la playa
+the beach
+el bosque
+the forest
+la espada
+the sword
+el espejo
+the mirror
+la luna
+the moon
+el viento
+the wind
+la piedra
+the stone
+el camino
+the path
+la lluvia
+the rain
+el cielo
+the sky"""
+
+
+def normalize_text(text: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z\s]", " ", text.lower())
+    return " ".join(cleaned.split())
+
+
+def compact_key(text: str) -> str:
+    return re.sub(r"\s+", "", normalize_text(text))
+
+
+class DragBoxSelector:
+    """Fullscreen transparent overlay for dragging a selection box over screen text."""
+
+    def __init__(self, parent: tk.Tk, on_complete):
+        self.on_complete = on_complete
+        self.start_x = 0
+        self.start_y = 0
+        self.rect_id = None
+
+        self.win = tk.Toplevel(parent)
+        self.win.attributes("-fullscreen", True)
+        self.win.attributes("-alpha", 0.25)
+        self.win.attributes("-topmost", True)
+        self.win.configure(bg="#000000")
+        self.win.config(cursor="crosshair")
+
+        self.canvas = tk.Canvas(
+            self.win, bg="#000000", highlightthickness=0, cursor="crosshair"
+        )
+        self.canvas.pack(fill="both", expand=True)
+
+        self.canvas.create_text(
+            self.win.winfo_screenwidth() // 2,
+            36,
+            text="Click and drag a box around the target word  •  Press ESC to cancel",
+            fill="#ffffff",
+            font=("Segoe UI", 13, "bold"),
+        )
+
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.win.bind("<Escape>", lambda _e: self.win.destroy())
+
+    def _on_press(self, event):
+        self.start_x = event.x
+        self.start_y = event.y
+        if self.rect_id:
+            self.canvas.delete(self.rect_id)
+        self.rect_id = self.canvas.create_rectangle(
+            self.start_x,
+            self.start_y,
+            self.start_x,
+            self.start_y,
+            outline="#10b981",
+            width=3,
+        )
+
+    def _on_drag(self, event):
+        if self.rect_id:
+            self.canvas.coords(
+                self.rect_id, self.start_x, self.start_y, event.x, event.y
+            )
+
+    def _on_release(self, event):
+        x1, y1 = self.start_x, self.start_y
+        x2, y2 = event.x, event.y
+        left, top = min(x1, x2), min(y1, y2)
+        width, height = abs(x2 - x1), abs(y2 - y1)
+        self.win.destroy()
+        if width >= 12 and height >= 12:
+            self.on_complete({"left": left, "top": top, "width": width, "height": height})
+
+
+class VocabMacroApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Vocab Macro")
+        self.root.geometry("430x660")
+        self.root.minsize(390, 580)
+        self.root.configure(bg="#f4f5f9")
+
+        self.running = False
+        self.vocab = {}
+        self.compact_vocab = {}
+        self.prompt_region = None
+        self.input_pos = None
+        self.last_seen = ""
+        self.last_answered = ""
+
+        # Timing & macro settings
+        self.always_on_top_var = tk.BooleanVar(value=True)
+        self.scan_interval = 0.20
+        self.post_answer_delay = 0.60
+        self.click_delay = 0.12
+        self.pre_enter_delay = 0.15
+        self.key_interval = 0.03
+        self.click_input = True
+        self.clear_first = True
+        self.press_enter = True
+        self.input_mode = "native_type"  # "native_type", "paste", or "pyautogui_type"
+        self.tesseract_path = find_tesseract() or r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+
+        self._apply_tesseract_path()
+        self._build_ui()
+        self._load_words()
+        self._apply_always_on_top()
+
+        try:
+            keyboard.add_hotkey("f8", self.toggle_macro)
+        except Exception:
+            pass
+
+    def _apply_tesseract_path(self):
+        if self.tesseract_path and os.path.isfile(self.tesseract_path):
+            pytesseract.pytesseract.tesseract_cmd = self.tesseract_path
+            return True
+        return False
+
+    def _apply_always_on_top(self):
+        self.root.attributes("-topmost", self.always_on_top_var.get())
+
+    def _build_ui(self):
+        top_bar = tk.Frame(self.root, bg="#f4f5f9")
+        top_bar.pack(fill="x", padx=16, pady=(14, 4))
+
+        tk.Label(
+            top_bar,
+            text="Vocab Macro",
+            font=("Segoe UI", 16, "bold"),
+            bg="#f4f5f9",
+            fg="#111827",
+        ).pack(side="left")
+
+        right_bar = tk.Frame(top_bar, bg="#f4f5f9")
+        right_bar.pack(side="right")
+
+        tk.Checkbutton(
+            right_bar,
+            text="Always on Top",
+            variable=self.always_on_top_var,
+            command=self._apply_always_on_top,
+            bg="#f4f5f9",
+            fg="#374151",
+            activebackground="#f4f5f9",
+            font=("Segoe UI", 9),
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            right_bar,
+            text="Settings",
+            command=self.open_settings,
+            bg="#e5e7eb",
+            fg="#111827",
+            activebackground="#d1d5db",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        ).pack(side="left")
+
+        tk.Label(
+            self.root,
+            text="F8: Start/Stop Auto  •  Top-left corner: Emergency abort",
+            font=("Segoe UI", 8),
+            bg="#f4f5f9",
+            fg="#6b7280",
+        ).pack(anchor="w", padx=16, pady=(0, 8))
+
+        # Word List Card
+        list_card = tk.Frame(self.root, bg="#ffffff", bd=1, relief="solid")
+        list_card.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+
+        list_header = tk.Frame(list_card, bg="#ffffff")
+        list_header.pack(fill="x", padx=12, pady=(10, 4))
+
+        tk.Label(
+            list_header,
+            text="Word List (Spanish / English lines)",
+            font=("Segoe UI", 10, "bold"),
+            bg="#ffffff",
+            fg="#1f2937",
+        ).pack(side="left")
+
+        self.pair_count_lbl = tk.Label(
+            list_header,
+            text="0 pairs",
+            font=("Segoe UI", 9),
+            bg="#ffffff",
+            fg="#7c3aed",
+        )
+        self.pair_count_lbl.pack(side="right")
+
+        self.text_area = scrolledtext.ScrolledText(
+            list_card,
+            height=11,
+            font=("Consolas", 10),
+            bg="#fafafa",
+            fg="#111827",
+            bd=0,
+            padx=8,
+            pady=8,
+            wrap="word",
+        )
+        self.text_area.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        self.text_area.insert("1.0", DEFAULT_WORDS)
+
+        tk.Button(
+            list_card,
+            text="Save Word List",
+            command=self._load_words,
+            bg="#7c3aed",
+            fg="#ffffff",
+            activebackground="#6d28d9",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        ).pack(anchor="e", padx=12, pady=(0, 10))
+
+        # Screen Targets Card
+        cal_card = tk.Frame(self.root, bg="#ffffff", bd=1, relief="solid")
+        cal_card.pack(fill="x", padx=16, pady=(0, 12))
+
+        cal_top = tk.Frame(cal_card, bg="#ffffff")
+        cal_top.grid(row=0, column=0, columnspan=2, sticky="ew", padx=12, pady=(10, 6))
+
+        tk.Label(
+            cal_top,
+            text="Screen Targets",
+            font=("Segoe UI", 10, "bold"),
+            bg="#ffffff",
+            fg="#1f2937",
+        ).pack(side="left")
+
+        tk.Button(
+            cal_top,
+            text="Test Read",
+            command=self._test_read_once,
+            bg="#ede9fe",
+            fg="#5b21b6",
+            activebackground="#ddd6fe",
+            font=("Segoe UI", 8, "bold"),
+            relief="flat",
+            padx=8,
+            pady=2,
+            cursor="hand2",
+        ).pack(side="right")
+
+        self.lbl_region = tk.Label(
+            cal_card,
+            text="Word Box: Not set",
+            font=("Segoe UI", 9),
+            bg="#ffffff",
+            fg="#dc2626",
+        )
+        self.lbl_region.grid(row=1, column=0, sticky="w", padx=12, pady=3)
+
+        tk.Button(
+            cal_card,
+            text="Draw Word Box",
+            command=self._start_drag_word_box,
+            bg="#f3f4f6",
+            fg="#111827",
+            activebackground="#e5e7eb",
+            font=("Segoe UI", 9),
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        ).grid(row=1, column=1, sticky="e", padx=12, pady=3)
+
+        self.lbl_input = tk.Label(
+            cal_card,
+            text="Input Box: Not set",
+            font=("Segoe UI", 9),
+            bg="#ffffff",
+            fg="#dc2626",
+        )
+        self.lbl_input.grid(row=2, column=0, sticky="w", padx=12, pady=(3, 10))
+
+        tk.Button(
+            cal_card,
+            text="Set Input Box",
+            command=self._capture_input_box,
+            bg="#f3f4f6",
+            fg="#111827",
+            activebackground="#e5e7eb",
+            font=("Segoe UI", 9),
+            relief="flat",
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        ).grid(row=2, column=1, sticky="e", padx=12, pady=(3, 10))
+
+        cal_card.columnconfigure(0, weight=1)
+
+        # Start / Stop Button & Status
+        self.start_btn = tk.Button(
+            self.root,
+            text="START AUTO (F8)",
+            command=self.toggle_macro,
+            bg="#10b981",
+            fg="#ffffff",
+            activebackground="#059669",
+            font=("Segoe UI", 11, "bold"),
+            relief="flat",
+            pady=10,
+            cursor="hand2",
+        )
+        self.start_btn.pack(fill="x", padx=16, pady=(0, 6))
+
+        self.status_lbl = tk.Label(
+            self.root,
+            text="Ready — draw a box over the word and set the input box.",
+            font=("Segoe UI", 9),
+            bg="#f4f5f9",
+            fg="#4b5563",
+            wraplength=390,
+            justify="center",
+        )
+        self.status_lbl.pack(pady=(0, 12))
+
+    def open_settings(self):
+        win = tk.Toplevel(self.root)
+        win.title("Macro Settings")
+        win.geometry("385x440")
+        win.configure(bg="#f4f5f9")
+        win.transient(self.root)
+        win.grab_set()
+        win.attributes("-topmost", self.always_on_top_var.get())
+
+        pad = {"padx": 14, "pady": 5}
+
+        tk.Label(
+            win, text="Click Delay After Focus (sec):", bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=0, column=0, sticky="w", **pad)
+        click_entry = tk.Entry(win, width=10)
+        click_entry.insert(0, str(self.click_delay))
+        click_entry.grid(row=0, column=1, sticky="e", **pad)
+
+        tk.Label(
+            win, text="Delay Before Pressing Enter (sec):", bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=1, column=0, sticky="w", **pad)
+        enter_delay_entry = tk.Entry(win, width=10)
+        enter_delay_entry.insert(0, str(self.pre_enter_delay))
+        enter_delay_entry.grid(row=1, column=1, sticky="e", **pad)
+
+        tk.Label(
+            win, text="Re-read Delay After Answer (sec):", bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=2, column=0, sticky="w", **pad)
+        delay_entry = tk.Entry(win, width=10)
+        delay_entry.insert(0, str(self.post_answer_delay))
+        delay_entry.grid(row=2, column=1, sticky="e", **pad)
+
+        tk.Label(
+            win, text="Scan Interval (sec):", bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=3, column=0, sticky="w", **pad)
+        scan_entry = tk.Entry(win, width=10)
+        scan_entry.insert(0, str(self.scan_interval))
+        scan_entry.grid(row=3, column=1, sticky="e", **pad)
+
+        tk.Label(
+            win, text="Send Method:", bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=4, column=0, sticky="w", **pad)
+        mode_var = tk.StringVar(value=self.input_mode)
+        tk.OptionMenu(win, mode_var, "native_type", "paste", "pyautogui_type").grid(
+            row=4, column=1, sticky="e", **pad
+        )
+
+        click_var = tk.BooleanVar(value=self.click_input)
+        tk.Checkbutton(
+            win, text="Click input box before sending", variable=click_var,
+            bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=14, pady=2)
+
+        clear_var = tk.BooleanVar(value=self.clear_first)
+        tk.Checkbutton(
+            win, text="Clear box (Ctrl+A, Backspace) first", variable=clear_var,
+            bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=6, column=0, columnspan=2, sticky="w", padx=14, pady=2)
+
+        enter_var = tk.BooleanVar(value=self.press_enter)
+        tk.Checkbutton(
+            win, text="Press Enter after sending", variable=enter_var,
+            bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=7, column=0, columnspan=2, sticky="w", padx=14, pady=2)
+
+        tk.Label(
+            win, text="Tesseract Path:", bg="#f4f5f9", fg="#1f2937", font=("Segoe UI", 9)
+        ).grid(row=8, column=0, columnspan=2, sticky="w", padx=14, pady=(6, 2))
+        tess_entry = tk.Entry(win, width=44)
+        tess_entry.insert(0, self.tesseract_path)
+        tess_entry.grid(row=9, column=0, columnspan=2, padx=14, pady=(0, 8))
+
+        def save_settings():
+            try:
+                c_val = max(0.01, float(click_entry.get().strip()))
+                pe_val = max(0.01, float(enter_delay_entry.get().strip()))
+                d_val = max(0.05, float(delay_entry.get().strip()))
+                s_val = max(0.03, float(scan_entry.get().strip()))
+            except ValueError:
+                messagebox.showerror("Invalid Number", "Enter valid numbers.", parent=win)
+                return
+
+            self.click_delay = c_val
+            self.pre_enter_delay = pe_val
+            self.post_answer_delay = d_val
+            self.scan_interval = s_val
+            self.input_mode = mode_var.get()
+            self.click_input = click_var.get()
+            self.clear_first = clear_var.get()
+            self.press_enter = enter_var.get()
+            self.tesseract_path = tess_entry.get().strip()
+            self._apply_tesseract_path()
+            self.status_lbl.config(text="Settings saved.")
+            win.destroy()
+
+        tk.Button(
+            win,
+            text="Save Settings",
+            command=save_settings,
+            bg="#7c3aed",
+            fg="#ffffff",
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=14,
+            pady=6,
+            cursor="hand2",
+        ).grid(row=10, column=0, columnspan=2, pady=(4, 10))
+
+    def _load_words(self):
+        raw = self.text_area.get("1.0", "end").splitlines()
+        lines = [line.strip() for line in raw if line.strip()]
+        pairs = {}
+        compact_pairs = {}
+        for i in range(0, len(lines) - 1, 2):
+            spanish = lines[i]
+            english = normalize_text(lines[i + 1])
+            if english:
+                pairs[english] = spanish
+                compact_pairs[compact_key(english)] = (english, spanish)
+        self.vocab = pairs
+        self.compact_vocab = compact_pairs
+        self.pair_count_lbl.config(text=f"{len(self.vocab)} pairs")
+        self.status_lbl.config(text=f"Loaded {len(self.vocab)} word pairs.")
+
+    def _match_word(self, detected: str):
+        if detected in self.vocab:
+            return detected, self.vocab[detected]
+        c_key = compact_key(detected)
+        if c_key in self.compact_vocab:
+            return self.compact_vocab[c_key]
+        return None, None
+
+    def _start_drag_word_box(self):
+        def _on_boxed(region):
+            self.prompt_region = region
+            self.lbl_region.config(
+                text=f"Word Box: {region['width']}x{region['height']} @ ({region['left']}, {region['top']})",
+                fg="#16a34a",
+            )
+            self.status_lbl.config(text="Word box set. Click 'Test Read' or 'START AUTO'.")
+
+        DragBoxSelector(self.root, _on_boxed)
+
+    def _capture_input_box(self):
+        messagebox.showinfo(
+            "Set Input Box",
+            "Hover your mouse over the answer input box and wait 3 seconds."
+        )
+        self.root.update()
+        time.sleep(3)
+        x, y = pyautogui.position()
+        self.input_pos = (x, y)
+        self.lbl_input.config(text=f"Input Box: ({x}, {y})", fg="#16a34a")
+        self.status_lbl.config(text=f"Input box set to ({x}, {y}).")
+
+    def _test_read_once(self):
+        if not self._apply_tesseract_path():
+            messagebox.showerror("Tesseract Not Found", "Install Tesseract OCR first.")
+            return
+        if not self.prompt_region:
+            messagebox.showwarning("Set Word Box", "Draw the Word Box first.")
+            return
+        with mss.mss() as sct:
+            word = self._read_screen_word(sct)
+        matched_eng, matched_spa = self._match_word(word)
+        if matched_spa:
+            self.status_lbl.config(text=f"Test Read: '{word}' → '{matched_spa}' (matched '{matched_eng}')")
+        else:
+            self.status_lbl.config(text=f"Test Read: '{word}' (no match in list)")
+
+    def toggle_macro(self):
+        if self.running:
+            self.running = False
+            self.root.after(0, lambda: self.start_btn.config(text="START AUTO (F8)", bg="#10b981"))
+            self.root.after(0, lambda: self.status_lbl.config(text="Stopped."))
+        else:
+            if not self._apply_tesseract_path():
+                messagebox.showerror(
+                    "Tesseract Not Found",
+                    "Install Tesseract OCR or set its path in Settings."
+                )
+                return
+            if not self.prompt_region or not self.input_pos:
+                messagebox.showwarning("Missing Target", "Draw Word Box and Set Input Box first.")
+                return
+
+            self._load_words()
+            self.running = True
+            self.last_seen = ""
+            self.last_answered = ""
+            self.root.after(0, lambda: self.start_btn.config(text="STOP AUTO (F8)", bg="#ef4444"))
+            self.root.after(0, lambda: self.status_lbl.config(text="Auto-watching screen..."))
+            threading.Thread(target=self._macro_loop, daemon=True).start()
+
+    def _read_screen_word(self, sct: mss.mss) -> str:
+        shot = sct.grab(self.prompt_region)
+        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+        w, h = img.size
+        img = img.resize((w * 3, h * 3), Image.Resampling.LANCZOS)
+        gray = ImageOps.grayscale(img)
+
+        raw_text = pytesseract.image_to_string(gray, config="--psm 7")
+        return normalize_text(raw_text)
+
+    def _submit_answer(self, answer: str):
+        if self.click_input and self.input_pos:
+            pyautogui.click(self.input_pos[0], self.input_pos[1])
+            time.sleep(self.click_delay)
+
+        if self.clear_first:
+            keyboard.send("ctrl+a")
+            time.sleep(0.04)
+            keyboard.send("backspace")
+            time.sleep(0.04)
+
+        if self.input_mode == "paste":
+            pyperclip.copy(answer)
+            time.sleep(0.08)
+            keyboard.send("ctrl+v")
+        elif self.input_mode == "pyautogui_type":
+            pyautogui.write(answer, interval=self.key_interval)
+        else:
+            keyboard.write(answer, delay=self.key_interval)
+
+        time.sleep(self.pre_enter_delay)
+        if self.press_enter:
+            keyboard.send("enter")
+
+    def _macro_loop(self):
+        with mss.mss() as sct:
+            while self.running:
+                try:
+                    detected = self._read_screen_word(sct)
+
+                    if not detected:
+                        self.last_seen = ""
+                        self.last_answered = ""
+                        self.root.after(0, lambda: self.status_lbl.config(text="Auto: waiting for word..."))
+                        time.sleep(self.scan_interval)
+                        continue
+
+                    if detected != self.last_seen:
+                        self.last_seen = detected
+                        if detected != self.last_answered:
+                            self.last_answered = ""
+
+                    matched_eng, answer = self._match_word(detected)
+                    if answer and matched_eng != self.last_answered:
+                        self._submit_answer(answer)
+                        self.last_answered = matched_eng
+
+                        self.root.after(
+                            0,
+                            lambda d=detected, a=answer: self.status_lbl.config(
+                                text=f"Auto: '{d}' → '{a}' | Reading next..."
+                            ),
+                        )
+                        time.sleep(self.post_answer_delay)
+                        continue
+
+                    self.root.after(
+                        0,
+                        lambda d=detected: self.status_lbl.config(
+                            text=f"Auto: saw '{d}' (checking list...)"
+                        ),
+                    )
+                except Exception as exc:
+                    self.root.after(0, lambda err=exc: self.status_lbl.config(text=f"Error: {err}"))
+
+                time.sleep(self.scan_interval)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = VocabMacroApp(root)
+    root.mainloop()
